@@ -204,11 +204,18 @@ final class PairSetup {
         deviceInfo.append(ltpk)
         let signature = try signingKey.signature(for: deviceInfo)
 
+        let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+            ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String
+        let deviceName = Host.current().localizedName ?? "Mac"
+        let displayName = appName.map { "\($0) (\(deviceName))" } ?? deviceName
+        let pairingName = OPACK.pack(.dictionary([("name", .string(displayName))]))
+
         // Build inner TLV
         let innerTLV = TLV8.encode([
             (.identifier, clientIDData),
             (.publicKey, ltpk),
             (.signature, Data(signature)),
+            (.name, pairingName),
         ])
 
         // Encrypt with ChaCha20-Poly1305
