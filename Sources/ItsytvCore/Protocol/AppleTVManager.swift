@@ -155,6 +155,20 @@ public final class AppleTVManager {
         connect(to: device, preservingPendingCommands: false)
     }
 
+    /// Remove this Mac's saved pairing and stop using the device if it is selected.
+    public func forgetPairing(for deviceID: String) throws {
+        try KeychainStorage.deletePairing(for: deviceID)
+        if lastConnectedDeviceID == deviceID {
+            LastConnectedDeviceStorage.clear()
+            pendingCompanionCommands.removeAll()
+        }
+        if connectedDeviceID == deviceID {
+            connection?.onDisconnect = nil
+            disconnect()
+            refreshScanning()
+        }
+    }
+
     @discardableResult
     public func connectToLastConnectedDevice() -> Bool {
         guard let device = LastConnectedDeviceStorage.load() else { return false }
