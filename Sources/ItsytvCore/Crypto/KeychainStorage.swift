@@ -61,12 +61,23 @@ public enum KeychainStorage {
     }
 
     public static func delete(for deviceID: String) {
+        _ = deleteItem(for: deviceID)
+    }
+
+    static func deletePairing(for deviceID: String) throws {
+        let status = deleteItem(for: deviceID)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw KeychainError.deleteFailed(status)
+        }
+    }
+
+    private static func deleteItem(for deviceID: String) -> OSStatus {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: deviceID,
         ]
-        SecItemDelete(query as CFDictionary)
+        return SecItemDelete(query as CFDictionary)
     }
 
     public static func allPairedDeviceIDs() -> [String] {
@@ -92,5 +103,6 @@ public enum KeychainStorage {
 
     public enum KeychainError: Swift.Error {
         case saveFailed(OSStatus)
+        case deleteFailed(OSStatus)
     }
 }
