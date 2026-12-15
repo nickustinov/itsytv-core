@@ -14,7 +14,17 @@ public enum KeychainStorage {
     enum LoadResult {
         case loaded(HAPCredentials)
         case notFound
+        /// The keychain can't be read yet (a locked iPhone): the pairing is fine, try later.
         case unavailable(OSStatus)
+        /// A saved pairing this build can never read – e.g. one saved by a differently
+        /// signed build (free download vs Mac App Store) whose access prompt was denied.
+        case unreadable(OSStatus)
+    }
+
+    /// What a failed read means for the pairing. Only errSecInteractionNotAllowed is
+    /// temporary; anything else would block every connect, so the Apple TV pairs again.
+    static func failureResult(for status: OSStatus) -> LoadResult {
+        status == errSecInteractionNotAllowed ? .unavailable(status) : .unreadable(status)
     }
 
     public static func save(credentials: HAPCredentials, for deviceID: String) throws {
@@ -26,7 +36,10 @@ public enum KeychainStorage {
             kSecAttrService as String: service,
             kSecAttrAccount as String: deviceID,
         ]
-        SecItemDelete(deleteQuery as CFDictionary)
+        let deleteStatus = SecItemDelete(deleteQuery as CFDictionary)
+        if deleteStatus != errSecSuccess && deleteStatus != errSecItemNotFound {
+            log.error("save(\(deviceID)): SecItemDelete of the old pairing failed with OSStatus \(deleteStatus)")
+        }
 
         let addQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -56,6 +69,8 @@ public enum KeychainStorage {
             return .loaded(exact)
         case .unavailable(let status):
             return .unavailable(status)
+        case .unreadable(let status):
+            return .unreadable(status)
         case .notFound:
             break
         }
@@ -69,7 +84,8 @@ public enum KeychainStorage {
                 return .loaded(fallback)
             case .unavailable(let status):
                 return .unavailable(status)
-            case .notFound:
+            case .unreadable, .notFound:
+                // Another Apple TV's pairing this build can't read is no match either
                 continue
             }
         }
@@ -92,7 +108,7 @@ public enum KeychainStorage {
         }
         if status != errSecSuccess {
             log.error("load(\(deviceID)): SecItemCopyMatching failed with OSStatus \(status)")
-            return .unavailable(status)
+            return failureResult(for: status)
         }
         guard let data = result as? Data else {
             return .notFound
