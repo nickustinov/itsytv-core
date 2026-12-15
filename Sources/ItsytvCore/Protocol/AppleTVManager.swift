@@ -121,6 +121,8 @@ public final class AppleTVManager {
     private var isReconnecting = false
     private var companionRetryCount = 0
     private static let maxCompanionRetries = 3
+    private var connectionGeneration: UInt64 = 0
+    private var usedFallbackCredentials = false
 
     private let discovery = DeviceDiscovery()
 
@@ -168,12 +170,22 @@ public final class AppleTVManager {
         LastConnectedDeviceStorage.load()?.id
     }
 
+    /// Sends an immediate keep-alive probe when connected so a socket that died
+    /// while the app was suspended is detected right away instead of waiting for
+    /// the next periodic keep-alive tick.
+    public func checkConnection() {
+        guard connectionStatus == .connected else { return }
+        connection?.sendKeepAlive()
+    }
+
     private func connect(
         to device: AppleTVDevice,
         preservingPendingCommands: Bool,
-        credentials: HAPCredentials? = nil
+        credentials: HAPCredentials? = nil,
+        allowFallbackCredentials: Bool = true
     ) {
         disconnect(clearPendingCommands: !preservingPendingCommands)
+        let generation = connectionGeneration
         connectionStatus = .connecting
         self.connectedDevice = device
         self.connectedDeviceName = device.name
@@ -182,28 +194,10 @@ public final class AppleTVManager {
         let conn = CompanionConnection()
         self.connection = conn
 
-        conn.onDisconnect = { [weak self] error in
+        conn.onDisconnect = { [weak self, weak conn] error in
             DispatchQueue.main.async {
-                guard let self else { return }
-                // Once connected or mid-verify after pairing, the companion link
-                // closing is expected — MRP runs over the AirPlay tunnel.
-                if self.connectionStatus == .connected || self.currentCredentials != nil {
-                    log.info("Companion link closed while session active — reconnecting")
-                    self.connection?.stopKeepAlive()
-                    self.connection?.stopTextInput()
-                    self.connection = nil
-                    self.textInputSessionUUID = nil
-                    self.sentText = ""
-                    self.reconnectCompanion()
-                    return
-                }
-                if let error {
-                    self.connectionStatus = .error(error.localizedDescription)
-                } else {
-                    self.connectionStatus = .disconnected
-                }
-                self.connectedDeviceName = nil
-                self.connectedDevice = nil
+                guard let self, self.connectionGeneration == generation, self.connection === conn else { return }
+                self.handleCompanionDisconnect(error: error, generation: generation)
             }
         }
 
@@ -213,14 +207,31 @@ public final class AppleTVManager {
 
         conn.onLocalNetworkDenied = { [weak self] in
             DispatchQueue.main.async {
-                self?.connectionStatus = .localNetworkDenied
+                guard let self, self.connectionGeneration == generation else { return }
+                self.connectionStatus = .localNetworkDenied
             }
         }
 
-        // Check for stored credentials (keyed by rpBA)
+        // Check for stored credentials (exact device ID first, then Bonjour collision fallback)
+        let resolvedCredentials: HAPCredentials?
+        if let credentials {
+            resolvedCredentials = credentials
+            usedFallbackCredentials = false
+        } else if let exact = KeychainStorage.load(for: device.id, allowNameFallback: false) {
+            resolvedCredentials = exact
+            usedFallbackCredentials = false
+        } else if allowFallbackCredentials,
+                  let fallback = KeychainStorage.load(for: device.id, allowNameFallback: true) {
+            resolvedCredentials = fallback
+            usedFallbackCredentials = true
+        } else {
+            resolvedCredentials = nil
+            usedFallbackCredentials = false
+        }
+
         let startSession: () -> Void
-        if let credentials = credentials ?? KeychainStorage.load(for: device.id) {
-            // Already paired — do pair-verify when connection is ready
+        if let credentials = resolvedCredentials {
+            // Already paired – do pair-verify when connection is ready
             self.currentCredentials = credentials
             startSession = { [weak self] in
                 self?.startPairVerify(credentials: credentials)
@@ -240,8 +251,9 @@ public final class AppleTVManager {
         conn.onConnect = { [weak self] in
             // Ready after a local network denial means the user allowed access in the meantime.
             DispatchQueue.main.async {
-                if self?.connectionStatus == .localNetworkDenied {
-                    self?.connectionStatus = .connecting
+                guard let self, self.connectionGeneration == generation else { return }
+                if self.connectionStatus == .localNetworkDenied {
+                    self.connectionStatus = .connecting
                 }
             }
             startSession()
@@ -254,6 +266,7 @@ public final class AppleTVManager {
     }
 
     private func disconnect(clearPendingCommands: Bool) {
+        connectionGeneration &+= 1
         connection?.stopTextInput()
         mrpManager.disconnect()
         connection?.disconnect()
@@ -262,6 +275,7 @@ public final class AppleTVManager {
         connectedDeviceName = nil
         connectedDevice = nil
         currentCredentials = nil
+        usedFallbackCredentials = false
         textInputSessionUUID = nil
         keyboardFocused = false
         sentText = ""
@@ -722,46 +736,78 @@ public final class AppleTVManager {
             } catch {
                 log.error("Pair-verify M2 failed: \(error.localizedDescription)")
 
-                // Identity mismatch means the Apple TV was factory-reset or replaced.
-                // Delete stale credentials and start fresh pairing automatically.
+                // Identity mismatch means the Apple TV was factory-reset or replaced,
+                // or a Bonjour fallback matched a different Apple TV sharing the same base name.
                 if let device = connectedDevice, case .identityMismatch = error as? PairVerify.Error {
-                    log.info("Identity mismatch for \(device.id) — deleting stale credentials and re-pairing")
-                    KeychainStorage.delete(for: device.id)
-                    currentCredentials = nil
-                    connection?.disconnect()
-                    connection = nil
-                    connect(to: device)
+                    if usedFallbackCredentials {
+                        log.info("Identity mismatch on Bonjour fallback for \(device.id) – pairing fresh without deleting other device credentials")
+                    } else {
+                        log.info("Identity mismatch for \(device.id) – deleting stale credentials and re-pairing")
+                        KeychainStorage.delete(for: device.id)
+                    }
+                    DispatchQueue.main.async {
+                        self.connect(to: device, preservingPendingCommands: false, allowFallbackCredentials: false)
+                    }
                     return
                 }
 
                 if isReconnecting {
-                    log.info("Pair-verify failed during reconnect — retrying")
-                    connection?.disconnect()
-                    connection = nil
-                    if companionRetryCount < Self.maxCompanionRetries {
-                        companionRetryCount += 1
-                        DispatchQueue.global().asyncAfter(deadline: .now() + 1) { [weak self] in
-                            self?.reconnectCompanion()
+                    log.info("Pair-verify failed during reconnect – retrying")
+                    let generation = connectionGeneration
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.connectionGeneration == generation else { return }
+                        self.connection?.disconnect()
+                        self.connection = nil
+                        if self.companionRetryCount < Self.maxCompanionRetries {
+                            self.companionRetryCount += 1
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                                guard let self, self.connectionGeneration == generation else { return }
+                                self.reconnectCompanion(generation: generation)
+                            }
+                        } else {
+                            log.warning("Companion reconnect retries exhausted")
+                            self.companionRetryCount = 0
+                            self.isReconnecting = false
+                            if self.connectionStatus == .connecting {
+                                self.connectionStatus = .error(error.localizedDescription)
+                            }
                         }
-                    } else {
-                        log.warning("Companion reconnect retries exhausted")
-                        companionRetryCount = 0
-                        isReconnecting = false
                     }
                 } else {
                     let message: String
                     if error is CryptoKit.CryptoKitError {
-                        message = "Pairing credentials are invalid — try unpairing and pairing again"
+                        message = "Pairing credentials are invalid – try unpairing and pairing again"
                     } else {
                         message = error.localizedDescription
                     }
                     DispatchQueue.main.async {
+                        self.connectionGeneration &+= 1
+                        self.connection?.disconnect()
+                        self.connection = nil
+                        self.currentCredentials = nil
                         self.connectionStatus = .error(message)
                     }
                 }
             }
 
         case 0x04: // M4: verify complete, enable encryption
+            do {
+                try verify.verifyM4(frame)
+            } catch {
+                log.error("Pair-verify M4 failed: \(error.localizedDescription)")
+                let message = error.localizedDescription
+                DispatchQueue.main.async {
+                    self.connectionGeneration &+= 1
+                    self.connection?.disconnect()
+                    self.connection = nil
+                    self.currentCredentials = nil
+                    self.isReconnecting = false
+                    self.companionRetryCount = 0
+                    self.connectionStatus = .error(message)
+                }
+                return
+            }
+
             if let crypto = verify.deriveTransportKeys() {
                 connection?.enableEncryption(crypto)
                 isReconnecting = false
@@ -834,15 +880,16 @@ public final class AppleTVManager {
             // unless we register a TV-remote-control session first. On older
             // tvOS the device replies harmlessly or ignores it — the 2 s
             // timeout below makes sure we still proceed in either case.
+            let generation = self?.connectionGeneration
             var didProceed = false
             let proceed: () -> Void = { [weak self] in
                 DispatchQueue.main.async {
-                    guard !didProceed else { return }
+                    guard let self, self.connectionGeneration == generation, !didProceed else { return }
                     didProceed = true
-                    self?.connectionStatus = .connected
-                    self?.discovery.pause()
-                    self?.flushPendingCompanionCommands()
-                    self?.fetchApps()
+                    self.connectionStatus = .connected
+                    self.discovery.pause()
+                    self.flushPendingCompanionCommands()
+                    self.fetchApps()
                 }
             }
             self?.connection?.startTVRCSession { proceed() }
@@ -852,7 +899,53 @@ public final class AppleTVManager {
         }
     }
 
-    private func reconnectCompanion() {
+    private func handleCompanionDisconnect(error: Swift.Error?, generation: UInt64) {
+        guard connectionGeneration == generation else { return }
+
+        if connectionStatus == .connected || (connectionStatus == .connecting && currentCredentials != nil) {
+            connection?.stopKeepAlive()
+            connection?.stopTextInput()
+            connection = nil
+            textInputSessionUUID = nil
+            sentText = ""
+
+            if companionRetryCount < Self.maxCompanionRetries {
+                companionRetryCount += 1
+                isReconnecting = true
+                log.info("Companion link closed while session active – retrying (\(companionRetryCount)/\(Self.maxCompanionRetries))")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                    guard let self, self.connectionGeneration == generation else { return }
+                    self.reconnectCompanion(generation: generation)
+                }
+            } else {
+                log.warning("Companion reconnect retries exhausted")
+                companionRetryCount = 0
+                isReconnecting = false
+                if connectionStatus == .connecting {
+                    if let error {
+                        connectionStatus = .error(error.localizedDescription)
+                    } else {
+                        connectionStatus = .disconnected
+                    }
+                    connectedDeviceName = nil
+                    connectedDevice = nil
+                    currentCredentials = nil
+                }
+            }
+            return
+        }
+
+        if let error {
+            connectionStatus = .error(error.localizedDescription)
+        } else {
+            connectionStatus = .disconnected
+        }
+        connectedDeviceName = nil
+        connectedDevice = nil
+    }
+
+    private func reconnectCompanion(generation: UInt64) {
+        guard connectionGeneration == generation else { return }
         guard let device = connectedDevice, let credentials = currentCredentials else {
             log.warning("Cannot reconnect companion: no device or credentials")
             return
@@ -863,19 +956,10 @@ public final class AppleTVManager {
         let conn = CompanionConnection()
         self.connection = conn
 
-        conn.onDisconnect = { [weak self] error in
+        conn.onDisconnect = { [weak self, weak conn] error in
             DispatchQueue.main.async {
-                guard let self else { return }
-                if self.connectionStatus == .connected {
-                    log.info("Companion link closed while MRP tunnel active — reconnecting")
-                    self.connection?.stopKeepAlive()
-                    self.connection?.stopTextInput()
-                    self.connection = nil
-                    self.textInputSessionUUID = nil
-                    self.sentText = ""
-                    self.reconnectCompanion()
-                    return
-                }
+                guard let self, self.connectionGeneration == generation, self.connection === conn else { return }
+                self.handleCompanionDisconnect(error: error, generation: generation)
             }
         }
 

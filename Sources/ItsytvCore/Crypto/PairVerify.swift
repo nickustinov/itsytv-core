@@ -21,7 +21,7 @@ final class PairVerify {
             case .missingTLVField(let f): return "Missing TLV field: \(f)"
             case .serverError(let c):
                 switch c {
-                case 2: return "Wrong PIN"
+                case 2: return "Pairing rejected by Apple TV – check AirPlay access settings or try unpairing and pairing again"
                 case 5: return "Too many attempts – try again later"
                 default: return "Apple TV error: \(c)"
                 }
@@ -151,6 +151,20 @@ final class PairVerify {
             ("_pd", .data(tlvOut)),
         ]))
         return CompanionFrame(type: .pairVerifyNext, payload: payload)
+    }
+
+    // MARK: - M4: verify server accepted our proof
+
+    func verifyM4(_ m4Frame: CompanionFrame) throws {
+        let response = try OPACK.unpack(m4Frame.payload)
+        guard let pdData = response["_pd"]?.dataValue else {
+            throw Error.invalidServerResponse
+        }
+
+        let tlvItems = TLV8.decode(pdData)
+        if let errorData = TLV8.find(.error, in: tlvItems), let code = errorData.first {
+            throw Error.serverError(code)
+        }
     }
 
     // MARK: - Derive transport encryption keys

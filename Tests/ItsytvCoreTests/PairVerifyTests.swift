@@ -83,4 +83,51 @@ final class PairVerifyTests: XCTestCase {
 
         XCTAssertNotEqual(pk1, pk2)
     }
+
+    // MARK: - M4 verification
+
+    func testVerifyM4SucceedsWithoutErrorTLV() throws {
+        let verify = PairVerify(credentials: makeCredentials())
+        let tlv = TLV8.encode([(.seqNo, Data([0x04]))])
+        let frame = CompanionFrame(
+            type: .pairVerifyNext,
+            payload: OPACK.pack(.dictionary([("_pd", .data(tlv))]))
+        )
+
+        XCTAssertNoThrow(try verify.verifyM4(frame))
+    }
+
+    func testVerifyM4ThrowsServerErrorWhenAuthRejected() {
+        let verify = PairVerify(credentials: makeCredentials())
+        let tlv = TLV8.encode([
+            (.seqNo, Data([0x04])),
+            (.error, Data([0x02])),
+        ])
+        let frame = CompanionFrame(
+            type: .pairVerifyNext,
+            payload: OPACK.pack(.dictionary([("_pd", .data(tlv))]))
+        )
+
+        XCTAssertThrowsError(try verify.verifyM4(frame)) { error in
+            guard case PairVerify.Error.serverError(let code) = error else {
+                return XCTFail("Expected serverError, got \(error)")
+            }
+            XCTAssertEqual(code, 2)
+            XCTAssertFalse(error.localizedDescription.contains("Wrong PIN"))
+        }
+    }
+
+    func testVerifyM4ThrowsInvalidServerResponseWhenMissingPayloadData() {
+        let verify = PairVerify(credentials: makeCredentials())
+        let frame = CompanionFrame(
+            type: .pairVerifyNext,
+            payload: OPACK.pack(.dictionary([]))
+        )
+
+        XCTAssertThrowsError(try verify.verifyM4(frame)) { error in
+            guard case PairVerify.Error.invalidServerResponse = error else {
+                return XCTFail("Expected invalidServerResponse, got \(error)")
+            }
+        }
+    }
 }

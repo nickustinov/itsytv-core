@@ -16,6 +16,7 @@ final class DeviceDiscovery: NSObject {
     func start(onChange: @escaping ([AppleTVDevice]) -> Void) {
         self.onChange = onChange
         startBrowsing()
+        knockLastDevice()
         startRetryLoop()
     }
 
@@ -81,6 +82,10 @@ final class DeviceDiscovery: NSObject {
         retryTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
             guard let self else { return }
             self.restartBrowsing()
+            if let last = LastConnectedDeviceStorage.load(),
+               !self.devices.keys.contains(where: { BonjourName.matches($0, last.id) }) {
+                self.knockLastDevice()
+            }
         }
     }
 

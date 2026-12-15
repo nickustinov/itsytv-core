@@ -34,7 +34,22 @@ public enum KeychainStorage {
         }
     }
 
-    public static func load(for deviceID: String) -> HAPCredentials? {
+    public static func load(for deviceID: String, allowNameFallback: Bool = true) -> HAPCredentials? {
+        if let exact = loadExact(for: deviceID) {
+            return exact
+        }
+        guard allowNameFallback else { return nil }
+
+        for candidateID in BonjourName.fallbackCandidateIDs(for: deviceID, among: allPairedDeviceIDs()) {
+            if let fallback = loadExact(for: candidateID) {
+                log.info("Loaded credentials for \(deviceID) via Bonjour name fallback \(candidateID)")
+                return fallback
+            }
+        }
+        return nil
+    }
+
+    private static func loadExact(for deviceID: String) -> HAPCredentials? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -45,7 +60,7 @@ public enum KeychainStorage {
 
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status != errSecSuccess {
+        if status != errSecSuccess && status != errSecItemNotFound {
             log.error("load(\(deviceID)): SecItemCopyMatching failed with OSStatus \(status)")
         }
         guard status == errSecSuccess, let data = result as? Data else {
@@ -79,13 +94,13 @@ public enum KeychainStorage {
 
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status != errSecSuccess {
+        if status != errSecSuccess && status != errSecItemNotFound {
             log.error("allPairedDeviceIDs: SecItemCopyMatching failed with OSStatus \(status)")
         }
         guard status == errSecSuccess, let items = result as? [[String: Any]] else {
             return []
         }
-        log.error("allPairedDeviceIDs: found \(items.count) items")
+        log.debug("allPairedDeviceIDs: found \(items.count) items")
 
         return items.compactMap { $0[kSecAttrAccount as String] as? String }
     }
