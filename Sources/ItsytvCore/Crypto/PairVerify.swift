@@ -107,13 +107,10 @@ final class PairVerify {
             throw Error.missingTLVField("signature")
         }
 
-        // Verify server identity matches stored credentials
+        // Verify server's Ed25519 signature first using the stored long-term public key.
+        // A valid signature cryptographically proves this is the exact paired Apple TV even
+        // if tvOS rotated its Companion identifier string (`serverID`).
         let serverID = String(data: Data(serverIDData), encoding: .utf8) ?? ""
-        guard serverID == credentials.serverID else {
-            throw Error.identityMismatch
-        }
-
-        // Verify server's Ed25519 signature
         var serverInfo = Data()
         serverInfo.append(serverEphemeralData)
         serverInfo.append(serverIDData)
@@ -121,6 +118,9 @@ final class PairVerify {
 
         let serverLTPK = try Curve25519.Signing.PublicKey(rawRepresentation: credentials.serverLTPK)
         guard serverLTPK.isValidSignature(serverSignature, for: serverInfo) else {
+            if serverID != credentials.serverID {
+                throw Error.identityMismatch
+            }
             throw Error.verificationFailed
         }
 

@@ -8,6 +8,14 @@ private let log = CoreLog(category: "Keychain")
 public enum KeychainStorage {
 
     private static let service = "com.itsytv.credentials"
+    private static let migrationLock = NSLock()
+    private static var migratedAccessibilityIDs: Set<String> = []
+
+    enum LoadResult {
+        case loaded(HAPCredentials)
+        case notFound
+        case unavailable(OSStatus)
+    }
 
     public static func save(credentials: HAPCredentials, for deviceID: String) throws {
         let data = try JSONEncoder().encode(credentials)
@@ -25,31 +33,50 @@ public enum KeychainStorage {
             kSecAttrService as String: service,
             kSecAttrAccount as String: deviceID,
             kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlocked,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
         ]
 
         let status = SecItemAdd(addQuery as CFDictionary, nil)
         guard status == errSecSuccess else {
             throw KeychainError.saveFailed(status)
         }
+        markAccessibilityMigrated(deviceID)
     }
 
     public static func load(for deviceID: String, allowNameFallback: Bool = true) -> HAPCredentials? {
-        if let exact = loadExact(for: deviceID) {
-            return exact
-        }
-        guard allowNameFallback else { return nil }
-
-        for candidateID in BonjourName.fallbackCandidateIDs(for: deviceID, among: allPairedDeviceIDs()) {
-            if let fallback = loadExact(for: candidateID) {
-                log.info("Loaded credentials for \(deviceID) via Bonjour name fallback \(candidateID)")
-                return fallback
-            }
+        if case .loaded(let credentials) = loadResult(for: deviceID, allowNameFallback: allowNameFallback) {
+            return credentials
         }
         return nil
     }
 
-    private static func loadExact(for deviceID: String) -> HAPCredentials? {
+    static func loadResult(for deviceID: String, allowNameFallback: Bool = true) -> LoadResult {
+        switch loadExactResult(for: deviceID) {
+        case .loaded(let exact):
+            return .loaded(exact)
+        case .unavailable(let status):
+            return .unavailable(status)
+        case .notFound:
+            break
+        }
+
+        guard allowNameFallback else { return .notFound }
+
+        for candidateID in BonjourName.fallbackCandidateIDs(for: deviceID, among: allPairedDeviceIDs()) {
+            switch loadExactResult(for: candidateID) {
+            case .loaded(let fallback):
+                log.info("Loaded credentials for \(deviceID) via Bonjour name fallback \(candidateID)")
+                return .loaded(fallback)
+            case .unavailable(let status):
+                return .unavailable(status)
+            case .notFound:
+                continue
+            }
+        }
+        return .notFound
+    }
+
+    private static func loadExactResult(for deviceID: String) -> LoadResult {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -60,19 +87,54 @@ public enum KeychainStorage {
 
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status != errSecSuccess && status != errSecItemNotFound {
-            log.error("load(\(deviceID)): SecItemCopyMatching failed with OSStatus \(status)")
+        if status == errSecItemNotFound {
+            return .notFound
         }
-        guard status == errSecSuccess, let data = result as? Data else {
-            return nil
+        if status != errSecSuccess {
+            log.error("load(\(deviceID)): SecItemCopyMatching failed with OSStatus \(status)")
+            return .unavailable(status)
+        }
+        guard let data = result as? Data else {
+            return .notFound
         }
 
+        migrateAccessibilityIfNeeded(for: deviceID)
+
         do {
-            return try JSONDecoder().decode(HAPCredentials.self, from: data)
+            return .loaded(try JSONDecoder().decode(HAPCredentials.self, from: data))
         } catch {
             log.error("Failed to decode credentials for \(deviceID): \(error.localizedDescription)")
-            return nil
+            return .notFound
         }
+    }
+
+    /// Upgrades older items saved with `kSecAttrAccessibleWhenUnlocked` to
+    /// `kSecAttrAccessibleAfterFirstUnlock` so iOS pre-warming and Lock Screen /
+    /// Control Center launches don't hit `errSecInteractionNotAllowed` (-25308).
+    private static func migrateAccessibilityIfNeeded(for deviceID: String) {
+        migrationLock.lock()
+        let alreadyMigrated = migratedAccessibilityIDs.contains(deviceID)
+        migrationLock.unlock()
+        guard !alreadyMigrated else { return }
+
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: deviceID,
+        ]
+        let attributes: [String: Any] = [
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+        ]
+        let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if status == errSecSuccess {
+            markAccessibilityMigrated(deviceID)
+        }
+    }
+
+    private static func markAccessibilityMigrated(_ deviceID: String) {
+        migrationLock.lock()
+        migratedAccessibilityIDs.insert(deviceID)
+        migrationLock.unlock()
     }
 
     public static func delete(for deviceID: String) {

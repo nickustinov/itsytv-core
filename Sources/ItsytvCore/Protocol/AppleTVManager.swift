@@ -212,21 +212,41 @@ public final class AppleTVManager {
             }
         }
 
-        // Check for stored credentials (exact device ID first, then Bonjour collision fallback)
+        // Check for stored credentials (exact device ID first, then Bonjour collision fallback).
+        // If Keychain is temporarily unavailable (e.g. device still locked, OSStatus -25308),
+        // abort cleanly instead of treating the Apple TV as unpaired and prompting for a PIN.
         let resolvedCredentials: HAPCredentials?
         if let credentials {
             resolvedCredentials = credentials
             usedFallbackCredentials = false
-        } else if let exact = KeychainStorage.load(for: device.id, allowNameFallback: false) {
-            resolvedCredentials = exact
-            usedFallbackCredentials = false
-        } else if allowFallbackCredentials,
-                  let fallback = KeychainStorage.load(for: device.id, allowNameFallback: true) {
-            resolvedCredentials = fallback
-            usedFallbackCredentials = true
         } else {
-            resolvedCredentials = nil
-            usedFallbackCredentials = false
+            switch KeychainStorage.loadResult(for: device.id, allowNameFallback: false) {
+            case .loaded(let exact):
+                resolvedCredentials = exact
+                usedFallbackCredentials = false
+            case .unavailable(let status):
+                log.warning("Keychain unavailable for \(device.id) (OSStatus \(status)) – aborting connect instead of re-pairing")
+                disconnect(clearPendingCommands: !preservingPendingCommands)
+                return
+            case .notFound:
+                if allowFallbackCredentials {
+                    switch KeychainStorage.loadResult(for: device.id, allowNameFallback: true) {
+                    case .loaded(let fallback):
+                        resolvedCredentials = fallback
+                        usedFallbackCredentials = true
+                    case .unavailable(let status):
+                        log.warning("Keychain unavailable during fallback for \(device.id) (OSStatus \(status)) – aborting connect instead of re-pairing")
+                        disconnect(clearPendingCommands: !preservingPendingCommands)
+                        return
+                    case .notFound:
+                        resolvedCredentials = nil
+                        usedFallbackCredentials = false
+                    }
+                } else {
+                    resolvedCredentials = nil
+                    usedFallbackCredentials = false
+                }
+            }
         }
 
         let startSession: () -> Void
