@@ -15,6 +15,24 @@ final class NowPlayingStateTests: XCTestCase {
         XCTAssertFalse(state.isPlaying)
     }
 
+    // MARK: - duration
+
+    func testFiniteDurationIsKept() {
+        let state = NowPlayingState(duration: 120, playbackRate: 1.0, timestamp: Date())
+        XCTAssertEqual(state.duration, 120)
+    }
+
+    /// A live stream has no fixed length, and the Apple TV reports its duration as NaN.
+    func testNotANumberDurationIsUnknown() {
+        let state = NowPlayingState(duration: .nan, playbackRate: 1.0, timestamp: Date())
+        XCTAssertNil(state.duration)
+    }
+
+    func testInfiniteDurationIsUnknown() {
+        let state = NowPlayingState(duration: .infinity, playbackRate: 1.0, timestamp: Date())
+        XCTAssertNil(state.duration)
+    }
+
     // MARK: - currentPosition
 
     func testCurrentPositionReturnsZeroWhenElapsedTimeNil() {
