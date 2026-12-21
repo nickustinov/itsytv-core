@@ -6,25 +6,25 @@
 [![iOS 17+](https://img.shields.io/badge/iOS-17%2B-blue.svg)](https://www.apple.com/ios/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Swift package implementing the Apple TV Companion Link and AirPlay 2 protocols. Powers [itsytv for macOS](https://github.com/nickustinov/itsytv-macos) and itsytv for iOS.
-
-If you want to control an Apple TV from Swift – discover it over Bonjour, pair with a PIN, send remote button presses, type into text fields, read now-playing state, or launch apps – this is a native implementation of the same MediaRemote (MRP) and Companion protocols the Siri Remote uses, with no Python or cloud dependency. It is the Swift counterpart to what [pyatv](https://github.com/postlund/pyatv) does for Python.
+Control an Apple TV from Swift over the local network. ItsytvCore implements Companion Link, AirPlay 2 and MediaRemote for [Itsytv on Mac](https://github.com/nickustinov/itsytv-macos), iPhone and iPad.
 
 ## What it does
 
 - **Device discovery** – finds Apple TVs on the local network via Bonjour
+- **Nearest Apple TV** – optionally matches Bluetooth signals to discovered devices and reports a clear nearest match
 - **Pairing** – SRP-based pair-setup (PIN entry) and pair-verify with Keychain-backed credential storage
 - **Remote control** – HID button commands (d-pad, select, menu, home, play/pause, volume)
 - **Text input** – live keyboard input to Apple TV text fields
 - **Now playing** – artwork, title, artist, progress, and playback state via MRP protobuf messages
-- **App launching** – launch installed apps and fetch their icons from the App Store
+- **Apps and links** – launch installed apps, fetch their icons and open links supported by the Apple TV app handling them
+- **Profiles** – list and switch between Apple TV profiles
 - **AirPlay 2 tunnel** – HAP-encrypted AirPlay control channel with MRP transport
 
 ## Architecture
 
 ```
 Sources/ItsytvCore/
-├── Discovery/            # Bonjour device discovery
+├── Discovery/            # Bonjour discovery and optional Bluetooth proximity
 ├── Protocol/
 │   ├── AppleTVManager    # Orchestrator: discovery -> pairing -> session -> commands
 │   ├── CompanionConnection / CompanionFrame  # TCP framing
@@ -54,7 +54,7 @@ Sources/ItsytvCore/
 
 ## Usage
 
-Add the package as a dependency:
+Clone this repository alongside your app and add the local package to your Swift package dependencies.
 
 ```swift
 .package(path: "../itsytv-core")
@@ -64,8 +64,18 @@ Add the package as a dependency:
 import ItsytvCore
 
 let manager = AppleTVManager()
-// manager handles discovery, pairing, and connection automatically
+manager.startScanning()
 ```
+
+Keep the manager alive while scanning. Observe `discoveredDevices`, call `connect(to:)` with the selected TV and handle the PIN prompt on first use. Call `stopScanning()` when discovery is no longer needed.
+
+### Optional proximity
+
+Call `startListeningForNearest()` when the user wants automatic selection. The host app needs a Bluetooth usage description and, on sandboxed macOS, the Bluetooth entitlement. The first call can prompt for access. Use `nearestDeviceID` only when it has a value. It returns `nil` if there is no recent signal or the readings are too close to call. Call `stopListeningForNearest()` when finished.
+
+### Links and profiles
+
+On a connected manager, `openLink(_:completion:)` reports whether the TV accepted the link. The destination app decides where it opens. Read the available profiles from `profiles` and pass one of those values to `switchProfile(to:)`.
 
 ## Requirements
 
