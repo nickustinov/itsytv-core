@@ -7,7 +7,7 @@ private let log = CoreLog(category: "AppIcons")
 /// Platform-agnostic – returns raw Data that callers convert to NSImage/UIImage.
 public enum AppIconFetcher {
 
-    /// SF Symbol fallbacks for Apple built-in tvOS apps that aren't on the App Store.
+    /// SF Symbols for Apple's built-in tvOS apps, which the App Store doesn't list under these IDs.
     public static let builtInSymbols: [String: String] = [
         "com.apple.TVAppStore": "bag",
         "com.apple.Arcade": "gamecontroller.fill",
@@ -25,6 +25,14 @@ public enum AppIconFetcher {
         "com.apple.podcasts": "antenna.radiowaves.left.and.right",
     ]
 
+    /// Built-in apps whose icon is on the App Store after all, under another ID.
+    private static let builtInAppStoreIDs = ["com.apple.TVWatchList": "com.apple.tv"]
+
+    /// The ID to look an app's icon up under on the App Store, nil for one without an icon there.
+    public static func appStoreID(for bundleID: String) -> String? {
+        builtInAppStoreIDs[bundleID] ?? (builtInSymbols[bundleID] == nil ? bundleID : nil)
+    }
+
     /// Fetch icon image data for a bundle ID, trying tvSoftware, software, then name search.
     /// Calls completion on main queue with Data on success, nil on failure.
     public static func fetchIconData(
@@ -32,24 +40,30 @@ public enum AppIconFetcher {
         name: String,
         completion: @escaping (Data?) -> Void
     ) {
-        guard builtInSymbols[bundleID] == nil else {
+        guard let storeID = appStoreID(for: bundleID) else {
             completion(nil)
             return
         }
 
         let country = Locale.current.region?.identifier.lowercased() ?? "us"
         let entities = ["tvSoftware", "software"]
-        fetchWithEntities(bundleID: bundleID, name: name, country: country, entities: entities, completion: completion)
+        // Built-in apps have names like "TV": searching for that finds somebody else's app.
+        let searchName = storeID == bundleID ? name : nil
+        fetchWithEntities(bundleID: storeID, name: searchName, country: country, entities: entities, completion: completion)
     }
 
     private static func fetchWithEntities(
         bundleID: String,
-        name: String,
+        name: String?,
         country: String,
         entities: [String],
         completion: @escaping (Data?) -> Void
     ) {
         guard let entity = entities.first else {
+            guard let name else {
+                DispatchQueue.main.async { completion(nil) }
+                return
+            }
             searchByName(bundleID: bundleID, name: name, country: country, completion: completion)
             return
         }
