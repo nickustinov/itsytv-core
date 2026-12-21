@@ -9,6 +9,7 @@ private let log = CoreLog(category: "Nearest")
 /// macOS hands apps the Apple TV's beacon, with its address. iOS removes everything Apple's devices
 /// put in there, but fills in the names of the ones it knows, and an Apple TV's name is also its
 /// Bonjour name.
+@Observable
 final class BeaconListener: NSObject {
     /// An Apple TV in the room is heard 3–6 times a second.
     private static let roundLength: TimeInterval = 4
@@ -16,8 +17,9 @@ final class BeaconListener: NSObject {
 
     private var central: CBCentralManager?
     private var timer: Timer?
-    private var readings = BeaconReadings()
+    @ObservationIgnored private var readings = BeaconReadings()
     private var isRunning = false
+    private(set) var isScanning = false
 
     static var accessIsUndecided: Bool { CBCentralManager.authorization == .notDetermined }
 
@@ -45,12 +47,15 @@ final class BeaconListener: NSObject {
     }
 
     private func startRound() {
-        central?.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
+        guard let central, central.state == .poweredOn else { return }
+        central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
+        isScanning = true
         schedule(after: Self.roundLength) { $0.finishRound() }
     }
 
     private func finishRound() {
         central?.stopScan()
+        isScanning = false
         readings.finishRound(at: Date())
         schedule(after: Self.pauseLength) { $0.startRound() }
     }
@@ -59,6 +64,7 @@ final class BeaconListener: NSObject {
         timer?.invalidate()
         timer = nil
         if central?.state == .poweredOn { central?.stopScan() }
+        isScanning = false
         readings = BeaconReadings()
     }
 

@@ -163,6 +163,9 @@ public final class AppleTVManager {
         beacons.start()
     }
 
+    /// True only during a Bluetooth scan, excluding permission prompts and pauses between rounds.
+    public var isListeningForNearest: Bool { beacons.isScanning }
+
     /// The user hasn't answered the question for Bluetooth access yet, so listening asks it – or it's
     /// on the screen right now.
     public var listeningAsksForAccess: Bool {
