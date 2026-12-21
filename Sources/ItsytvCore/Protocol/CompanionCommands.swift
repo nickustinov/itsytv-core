@@ -183,11 +183,62 @@ extension CompanionConnection {
     func launchApp(bundleID: String, completion: ((Swift.Error?) -> Void)? = nil) {
         sendRequest(
             eventName: "_launchApp",
-            content: .dictionary([
-                ("_bundleID", .string(bundleID)),
-            ]),
+            content: Self.launchContent(bundleID: bundleID),
             completion: completion
         )
+    }
+
+    /// Open a link in the Apple TV app that handles it. tvOS picks the app, as it does for a link
+    /// tapped on an iPhone.
+    func openLink(_ link: URL, responseHandler: @escaping (OPACK.Value) -> Void) {
+        sendRequest(
+            eventName: "_launchApp",
+            content: Self.launchContent(link: link),
+            responseHandler: responseHandler
+        )
+    }
+
+    static func launchContent(bundleID: String) -> OPACK.Value {
+        .dictionary([("_bundleID", .string(bundleID))])
+    }
+
+    static func launchContent(link: URL) -> OPACK.Value {
+        .dictionary([("_urlS", .string(link.absoluteString))])
+    }
+
+    /// Whether the Apple TV opened what `_launchApp` asked for. It answers with an error (115) when
+    /// no installed app takes a link.
+    static func launched(_ response: OPACK.Value) -> Bool {
+        response["_eu"] == nil
+    }
+
+    /// Fetch the profiles on the Apple TV.
+    func fetchProfiles(completion: @escaping ([AppleTVProfile]) -> Void) {
+        sendRequest(eventName: "FetchUserAccountsEvent", content: .dict([]), responseHandler: { response in
+            completion(Self.profiles(in: response))
+        })
+    }
+
+    static func profiles(in response: OPACK.Value) -> [AppleTVProfile] {
+        (response["_c"]?.dictValue ?? [])
+            .compactMap { pair in
+                guard let id = pair.key.stringValue, let name = pair.value.stringValue else { return nil }
+                return AppleTVProfile(id: id, name: name)
+            }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    /// Switch the Apple TV to another profile.
+    func switchProfile(to profile: AppleTVProfile, responseHandler: @escaping (OPACK.Value) -> Void) {
+        sendRequest(
+            eventName: "SwitchUserAccountEvent",
+            content: Self.switchContent(to: profile),
+            responseHandler: responseHandler
+        )
+    }
+
+    static func switchContent(to profile: AppleTVProfile) -> OPACK.Value {
+        .dictionary([("SwitchAccountID", .string(profile.id))])
     }
 
     /// Start a text input session. The response contains a session UUID and current text.

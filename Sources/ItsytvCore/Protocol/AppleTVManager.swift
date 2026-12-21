@@ -94,6 +94,8 @@ public final class AppleTVManager {
     public var osVersion: String?
     public var isScanning = false
     public var installedApps: [(bundleID: String, name: String)] = []
+    /// The profiles on the connected Apple TV.
+    public private(set) var profiles: [AppleTVProfile] = []
     public var keyboardFocused = false
     public var mrpManager = MRPManager()
     public var keyboardBlinkButton: CompanionButton = .select
@@ -150,6 +152,37 @@ public final class AppleTVManager {
         isScanning = false
         discovery.stop()
     }
+
+    // MARK: - Nearest Apple TV
+
+    private let beacons = BeaconListener()
+
+    /// Listens for the Bluetooth signals Apple TVs send, so `nearestDeviceID` is known. The first
+    /// call asks the user for Bluetooth access.
+    public func startListeningForNearest() {
+        beacons.start()
+    }
+
+    /// The user hasn't answered the question for Bluetooth access yet, so listening asks it – or it's
+    /// on the screen right now.
+    public var listeningAsksForAccess: Bool {
+        BeaconListener.accessIsUndecided
+    }
+
+    /// Stops listening and forgets what was heard.
+    public func stopListeningForNearest() {
+        beacons.stop()
+    }
+
+    /// The discovered Apple TV with a clearly stronger signal than the others; nil when it's too
+    /// close to call, or nothing was heard lately.
+    public var nearestDeviceID: String? {
+        beacons.nearest(among: discovery.deviceIDsBySignalSource)
+    }
+
+    /// Goes up with every button, swipe and app the user sends, so an app can tell whether the
+    /// remote is in use.
+    public private(set) var inputCount = 0
 
     // MARK: - Connection
 
@@ -309,6 +342,7 @@ public final class AppleTVManager {
         companionRetryCount = 0
         isReconnecting = false
         installedApps = []
+        profiles = []
         osVersion = nil
         if clearPendingCommands {
             pendingCompanionCommands.removeAll()
@@ -414,6 +448,7 @@ public final class AppleTVManager {
 
     /// Begin a touch using the provided reference touch surface size in points.
     public func touchBegan(referenceSize: CGSize) {
+        inputCount &+= 1
         touchSequenceID &+= 1
 
         if touchIsActive {
@@ -485,6 +520,20 @@ public final class AppleTVManager {
     public func launchApp(bundleID: String) {
         performOrQueueCompanionCommand { [weak self] in
             self?.connection?.launchApp(bundleID: bundleID)
+        }
+    }
+
+    /// Open a link on the Apple TV, such as one shared from a streaming app: the matching app opens
+    /// it there.
+    /// - Parameter completion: Called on the main queue with whether an app took the link.
+    public func openLink(_ link: URL, completion: ((Bool) -> Void)? = nil) {
+        let link = SharedLink.forAppleTV(link)
+        performOrQueueCompanionCommand { [weak self] in
+            self?.connection?.openLink(link) { response in
+                let opened = CompanionConnection.launched(response)
+                log.info("Link \(opened ? "opened" : "refused"): \(link.absoluteString)")
+                DispatchQueue.main.async { completion?(opened) }
+            }
         }
     }
 
@@ -916,6 +965,7 @@ public final class AppleTVManager {
                     self.discovery.pause()
                     self.flushPendingCompanionCommands()
                     self.fetchApps()
+                    self.fetchProfiles()
                 }
             }
             self?.connection?.startTVRCSession { proceed() }
@@ -1000,6 +1050,7 @@ public final class AppleTVManager {
     }
 
     private func performOrQueueCompanionCommand(_ command: @escaping () -> Void) {
+        inputCount &+= 1
         if connectionStatus == .connected, connection != nil {
             command()
             return
@@ -1084,6 +1135,23 @@ public final class AppleTVManager {
         connection?.fetchApps { [weak self] apps in
             DispatchQueue.main.async {
                 self?.installedApps = apps.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+            }
+        }
+    }
+
+    // MARK: - Profiles
+
+    private func fetchProfiles() {
+        connection?.fetchProfiles { [weak self] profiles in
+            log.info("Profiles: \(profiles.count)")
+            DispatchQueue.main.async { self?.profiles = profiles }
+        }
+    }
+
+    public func switchProfile(to profile: AppleTVProfile) {
+        performOrQueueCompanionCommand { [weak self] in
+            self?.connection?.switchProfile(to: profile) { response in
+                log.info("Switch profile reply: \(response)")
             }
         }
     }
