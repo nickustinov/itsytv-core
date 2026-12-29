@@ -234,8 +234,9 @@ public final class AppleTVManager {
             }
         }
 
-        conn.onFrame = { [weak self] frame in
-            self?.handleFrame(frame)
+        conn.onFrame = { [weak self, weak conn] frame in
+            guard let self, let conn, self.connection === conn else { return }
+            self.handleFrame(frame)
         }
 
         conn.onLocalNetworkDenied = { [weak self] in
@@ -943,12 +944,11 @@ public final class AppleTVManager {
             }
             self?.connection?.startKeepAlive()
             self?.connection?.startTouchSession()
-            // Start text input listener (like pyatv does on connect)
-            self?.connection?.startTextInput { [weak self] response in
-                if let content = response["_c"],
-                   let tiData = content["_tiD"]?.dataValue,
-                   let result = try? TextInputSession.decodeStartResponse(tiData) {
-                    self?.textInputSessionUUID = result.sessionUUID
+            // The initial response also covers a field that was already focused.
+            if let connection = self?.connection {
+                connection.startTextInput { [weak self, weak connection] response in
+                    guard let connection else { return }
+                    self?.reportKeyboardFocus(response["_c"], from: connection)
                 }
             }
             // tvOS 26.5+ silently drops FetchLaunchableApplicationsEvent
@@ -983,6 +983,7 @@ public final class AppleTVManager {
             connection?.stopTextInput()
             connection = nil
             textInputSessionUUID = nil
+            keyboardFocused = false
             sentText = ""
 
             if companionRetryCount < Self.maxCompanionRetries {
@@ -1039,8 +1040,9 @@ public final class AppleTVManager {
             }
         }
 
-        conn.onFrame = { [weak self] frame in
-            self?.handleFrame(frame)
+        conn.onFrame = { [weak self, weak conn] frame in
+            guard let self, let conn, self.connection === conn else { return }
+            self.handleFrame(frame)
         }
 
         conn.onConnect = { [weak self] in
@@ -1188,6 +1190,23 @@ public final class AppleTVManager {
     }
 
 
+    private func reportKeyboardFocus(_ content: OPACK.Value?, from source: CompanionConnection) {
+        let inputData = content?["_tiD"]?.dataValue
+        let sessionID = inputData.flatMap { data in
+            (try? TextInputSession.decodeStartResponse(data))?.sessionUUID
+        }
+        let isFocused = inputData != nil
+
+        DispatchQueue.main.async { [weak self, weak source] in
+            guard let self, let source, self.connection === source else { return }
+            if self.textInputSessionUUID != sessionID || !isFocused {
+                self.sentText = ""
+            }
+            self.textInputSessionUUID = sessionID
+            self.keyboardFocused = isFocused
+        }
+    }
+
     private func handleOPACKMessage(_ frame: CompanionFrame) {
         let message: OPACK.Value
         do {
@@ -1204,6 +1223,13 @@ public final class AppleTVManager {
         case CompanionMessageType.event.rawValue:
             let eventName = message["_i"]?.stringValue
             log.debug("Event: \(eventName ?? "?")")
+            if let connection {
+                if eventName == "_tiStarted" {
+                    reportKeyboardFocus(message["_c"], from: connection)
+                } else if eventName == "_tiStopped" {
+                    reportKeyboardFocus(nil, from: connection)
+                }
+            }
 
         case CompanionMessageType.response.rawValue:
             let xid = message["_x"]?.intValue ?? -1
