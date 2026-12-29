@@ -4,6 +4,7 @@ public struct NowPlayingState {
     public var title: String?
     public var artist: String?
     public var album: String?
+    /// Length in seconds. Nil when unknown, or when there is no fixed length (a live stream).
     public var duration: TimeInterval?
     public var elapsedTime: TimeInterval?
     public var playbackRate: Float
@@ -23,7 +24,8 @@ public struct NowPlayingState {
         self.title = title
         self.artist = artist
         self.album = album
-        self.duration = duration
+        // The Apple TV reports a live stream's duration as NaN, which traps in `Int(_:)`.
+        self.duration = duration.flatMap { $0.isFinite ? $0 : nil }
         self.elapsedTime = elapsedTime
         self.playbackRate = playbackRate
         self.timestamp = timestamp

@@ -101,12 +101,17 @@ final class CompanionConnection {
         let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
         timer.schedule(deadline: .now() + interval, repeating: interval)
         timer.setEventHandler { [weak self] in
-            guard let self, self.connection != nil else { return }
-            log.debug("Sending keep-alive NoOp")
-            self.send(frame: CompanionFrame(type: .noOp, payload: Data()))
+            self?.sendKeepAlive()
         }
         timer.resume()
         keepAliveTimer = timer
+    }
+
+    /// Sends a single NoOp frame immediately to verify that the socket is still alive.
+    func sendKeepAlive() {
+        guard connection != nil else { return }
+        log.debug("Sending keep-alive NoOp")
+        send(frame: CompanionFrame(type: .noOp, payload: Data()))
     }
 
     func stopKeepAlive() {

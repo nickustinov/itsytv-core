@@ -99,4 +99,55 @@ final class AirPlayPairVerifyTests: XCTestCase {
             }
         }
     }
+
+    func testProcessM2SucceedsWhenServerIDRotatesWithValidSignature() throws {
+        let clientKey = Curve25519.Signing.PrivateKey()
+        let serverKey = Curve25519.Signing.PrivateKey()
+        let creds = HAPCredentials(
+            clientLTSK: clientKey.rawRepresentation,
+            clientLTPK: clientKey.publicKey.rawRepresentation,
+            clientID: "test-client-id",
+            serverLTPK: serverKey.publicKey.rawRepresentation,
+            serverID: "original-server-id"
+        )
+
+        let verify = AirPlayPairVerify(credentials: creds)
+        let m1 = verify.makeM1()
+        let clientPK = try XCTUnwrap(TLV8.find(.publicKey, in: TLV8.decode(m1)))
+
+        let serverEphemeral = Curve25519.KeyAgreement.PrivateKey()
+        let shared = try serverEphemeral.sharedSecretFromKeyAgreement(
+            with: try Curve25519.KeyAgreement.PublicKey(rawRepresentation: clientPK)
+        )
+        let sessionKey = CryptoHelpers.hkdfFromShared(
+            shared,
+            salt: "Pair-Verify-Encrypt-Salt",
+            info: "Pair-Verify-Encrypt-Info"
+        )
+
+        let serverIDData = Data("rotated-server-id".utf8)
+        var serverInfo = Data()
+        serverInfo.append(serverEphemeral.publicKey.rawRepresentation)
+        serverInfo.append(serverIDData)
+        serverInfo.append(clientPK)
+        let signature = try serverKey.signature(for: serverInfo)
+
+        let innerTLV = TLV8.encode([
+            (.identifier, serverIDData),
+            (.signature, Data(signature)),
+        ])
+        let sealed = try ChaChaPoly.seal(
+            innerTLV,
+            using: SymmetricKey(data: sessionKey),
+            nonce: CryptoHelpers.padNonce("PV-Msg02")
+        )
+        let m2 = TLV8.encode([
+            (.seqNo, Data([0x02])),
+            (.publicKey, serverEphemeral.publicKey.rawRepresentation),
+            (.encryptedData, Data(sealed.ciphertext) + Data(sealed.tag)),
+        ])
+
+        let m3 = try verify.processM2AndMakeM3(m2)
+        XCTAssertFalse(m3.isEmpty)
+    }
 }

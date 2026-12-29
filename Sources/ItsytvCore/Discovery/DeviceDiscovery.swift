@@ -11,11 +11,30 @@ final class DeviceDiscovery: NSObject {
     private var onChange: (([AppleTVDevice]) -> Void)?
     private var services: [String: NetService] = [:]
     private var devices: [String: AppleTVDevice] = [:]
+    /// IPv4 addresses by service name. Kept apart from `services`, which holds unresolved ones
+    /// for a moment each time browsing restarts.
+    private var addresses: [String: [String]] = [:]
     private var retryTimer: Timer?
+
+    /// Apple TV ID by what its Bluetooth signals are known by: an IPv4 address or its name.
+    var deviceIDsBySignalSource: [String: String] {
+        Self.idsBySignalSource(deviceIDs: Array(devices.keys), addresses: addresses)
+    }
+
+    static func idsBySignalSource(deviceIDs: [String], addresses: [String: [String]]) -> [String: String] {
+        var ids: [String: String] = [:]
+        for id in deviceIDs {
+            for address in addresses[id] ?? [] { ids[address] = id }
+            ids[BonjourName.baseName(of: id)] = id
+        }
+        for id in deviceIDs { ids[id] = id }
+        return ids
+    }
 
     func start(onChange: @escaping ([AppleTVDevice]) -> Void) {
         self.onChange = onChange
         startBrowsing()
+        knockLastDevice()
         startRetryLoop()
     }
 
@@ -36,6 +55,7 @@ final class DeviceDiscovery: NSObject {
         pause()
         services.removeAll()
         devices.removeAll()
+        addresses.removeAll()
     }
 
     /// Returns all resolved services with their TXT records for debugging.
@@ -81,6 +101,10 @@ final class DeviceDiscovery: NSObject {
         retryTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
             guard let self else { return }
             self.restartBrowsing()
+            if let last = LastConnectedDeviceStorage.load(),
+               !self.devices.keys.contains(where: { BonjourName.matches($0, last.id) }) {
+                self.knockLastDevice()
+            }
         }
     }
 
@@ -176,6 +200,10 @@ final class DeviceDiscovery: NSObject {
 }
 
 extension DeviceDiscovery: NetServiceBrowserDelegate {
+    func netServiceBrowser(_ browser: NetServiceBrowser, didNotSearch errorDict: [String: NSNumber]) {
+        log.error("Browsing failed: \(errorDict)")
+    }
+
     func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
         log.info("Found service: \(service.name)")
         services[service.name] = service
@@ -187,12 +215,15 @@ extension DeviceDiscovery: NetServiceBrowserDelegate {
         log.info("Removed service: \(service.name)")
         services.removeValue(forKey: service.name)
         devices.removeValue(forKey: service.name)
+        addresses.removeValue(forKey: service.name)
         notifyChange()
     }
 }
 
 extension DeviceDiscovery: NetServiceDelegate {
     func netServiceDidResolveAddress(_ sender: NetService) {
+        let ipv4 = (sender.addresses ?? []).compactMap(SocketAddress.ipv4)
+        if !ipv4.isEmpty { addresses[sender.name] = ipv4 }
         processResolved(sender)
     }
 

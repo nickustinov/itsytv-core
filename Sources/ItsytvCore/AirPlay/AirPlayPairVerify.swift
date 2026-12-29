@@ -90,14 +90,9 @@ final class AirPlayPairVerify {
             throw Error.missingTLVField("signature")
         }
 
-        // Verify server identity
+        // Verify server's Ed25519 signature first using the stored long-term public key.
+        // A valid signature proves the server identity even if tvOS rotated `serverID`.
         let serverID = String(data: Data(serverIDData), encoding: .utf8) ?? ""
-        guard serverID == credentials.serverID else {
-            log.error("Identity mismatch: expected \(self.credentials.serverID), got \(serverID)")
-            throw Error.identityMismatch
-        }
-
-        // Verify server's Ed25519 signature
         var serverInfo = Data()
         serverInfo.append(serverEphemeralData)
         serverInfo.append(serverIDData)
@@ -105,6 +100,10 @@ final class AirPlayPairVerify {
 
         let serverLTPK = try Curve25519.Signing.PublicKey(rawRepresentation: credentials.serverLTPK)
         guard serverLTPK.isValidSignature(serverSignature, for: serverInfo) else {
+            if serverID != credentials.serverID {
+                log.error("Identity mismatch: expected \(self.credentials.serverID), got \(serverID)")
+                throw Error.identityMismatch
+            }
             throw Error.verificationFailed
         }
 
